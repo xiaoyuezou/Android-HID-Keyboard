@@ -1,0 +1,108 @@
+<?xml version="1.0" encoding="utf-8"?>
+<ScrollView xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:fillViewport="true">
+
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:orientation="vertical"
+        android:padding="12dp">
+
+        <TextView
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:text="Android HID Keyboard"
+            android:textSize="20sp"
+            android:textStyle="bold" />
+
+        <TextView
+            android:id="@+id/bluetoothStatus"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="4dp"
+            android:text="蓝牙：正在初始化" />
+
+        <TextView
+            android:id="@+id/nfcStatus"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="NFC：正在初始化" />
+
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:gravity="center_vertical"
+            android:orientation="horizontal">
+
+            <Button
+                android:id="@+id/pairDevice"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="配对电脑" />
+
+            <Button
+                android:id="@+id/chooseDevice"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="选择电脑" />
+
+            <Button
+                android:id="@+id/reconnect"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="重连" />
+
+            <CheckBox
+                android:id="@+id/reverseUid"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="UID 字节逆序" />
+        </LinearLayout>
+
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:gravity="center_vertical"
+            android:orientation="horizontal">
+
+            <EditText
+                android:id="@+id/manualInput"
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1"
+                android:hint="在此输入或粘贴文本"
+                android:imeOptions="actionDone|flagNoFullscreen"
+                android:inputType="textNoSuggestions"
+                android:maxLength="256"
+                android:singleLine="true" />
+
+            <Button
+                android:id="@+id/sendText"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="发送" />
+
+            <Button
+                android:id="@+id/restoreText"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="恢复上次" />
+        </LinearLayout>
+
+        <TextView
+            android:id="@+id/lastEvent"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="4dp"
+            android:text="等待输入或 NFC 标签"
+            android:textSize="14sp" />
+
+        <TextView
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="手机确认键只发送文本，不向电脑发送回车。电脑光标需停在目标输入框。"
+            android:textSize="12sp" />
+    </LinearLayout>
+</ScrollView>

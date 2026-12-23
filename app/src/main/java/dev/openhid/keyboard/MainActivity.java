@@ -1,0 +1,325 @@
+package dev.openhid.keyboard;
+
+import android.Manifest;
+import android.app.Activity;
+import android.app.AlertDialog;
+import android.bluetooth.BluetoothAdapter;
+import android.bluetooth.BluetoothDevice;
+import android.content.Context;
+import android.content.Intent;
+import android.content.pm.PackageManager;
+import android.media.AudioManager;
+import android.media.ToneGenerator;
+import android.nfc.NfcAdapter;
+import android.nfc.Tag;
+import android.os.Build;
+import android.os.Bundle;
+import android.os.SystemClock;
+import android.os.VibrationEffect;
+import android.os.Vibrator;
+import android.view.KeyEvent;
+import android.view.WindowManager;
+import android.view.inputmethod.EditorInfo;
+import android.view.inputmethod.InputMethodManager;
+import android.widget.Button;
+import android.widget.CheckBox;
+import android.widget.EditText;
+import android.widget.TextView;
+
+import java.util.List;
+
+public final class MainActivity extends Activity implements HidKeyboard.Listener {
+    private static final int BLUETOOTH_PERMISSION_REQUEST = 100;
+    private static final int ADVERTISE_PERMISSION_REQUEST = 101;
+    private static final int DISCOVERABLE_REQUEST = 102;
+    private static final long NFC_DEBOUNCE_MS = 1500;
+
+    private EditText manualInput;
+    private TextView bluetoothStatus;
+    private TextView nfcStatus;
+    private TextView lastEvent;
+    private CheckBox reverseUid;
+    private NfcAdapter nfcAdapter;
+    private HidKeyboard keyboard;
+    private ToneGenerator tone;
+    private Vibrator vibrator;
+    private boolean foreground;
+    private boolean permissionRequested;
+    private String lastUid;
+    private long lastUidAt;
+    private String lastManual;
+
+    @Override
+    protected void onCreate(Bundle savedInstanceState) {
+        super.onCreate(savedInstanceState);
+        getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        getWindow().setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_VISIBLE
+                | WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE);
+        setContentView(R.layout.activity_main);
+
+        bluetoothStatus = findViewById(R.id.bluetoothStatus);
+        nfcStatus = findViewById(R.id.nfcStatus);
+        lastEvent = findViewById(R.id.lastEvent);
+        manualInput = findViewById(R.id.manualInput);
+        reverseUid = findViewById(R.id.reverseUid);
+        Button chooseDevice = findViewById(R.id.chooseDevice);
+        Button pairDevice = findViewById(R.id.pairDevice);
+        Button reconnect = findViewById(R.id.reconnect);
+        Button sendText = findViewById(R.id.sendText);
+        Button restoreText = findViewById(R.id.restoreText);
+
+        reverseUid.setChecked(getPreferences(MODE_PRIVATE).getBoolean("reverse_uid", false));
+        reverseUid.setOnCheckedChangeListener((button, checked) ->
+                getPreferences(MODE_PRIVATE).edit().putBoolean("reverse_uid", checked).apply());
+        chooseDevice.setOnClickListener(view -> showDeviceChooser());
+        pairDevice.setOnClickListener(view -> startPairing());
+        reconnect.setOnClickListener(view -> {
+            if (hasBluetoothPermission()) keyboard.reconnect();
+            else requestBluetoothPermission();
+        });
+        sendText.setOnClickListener(view -> sendManual());
+        restoreText.setOnClickListener(view -> {
+            if (lastManual != null) {
+                manualInput.setText(lastManual);
+                manualInput.setSelection(manualInput.length());
+                showPhoneKeyboard();
+            }
+        });
+        manualInput.setImeOptions(EditorInfo.IME_ACTION_DONE | EditorInfo.IME_FLAG_NO_FULLSCREEN);
+        manualInput.setOnEditorActionListener((view, actionId, event) -> {
+            boolean confirmed = actionId == EditorInfo.IME_ACTION_DONE
+                    || (event != null && event.getKeyCode() == KeyEvent.KEYCODE_ENTER
+                    && event.getAction() == KeyEvent.ACTION_DOWN);
+            if (confirmed) {
+                sendManual();
+                return true;
+            }
+            return false;
+        });
+
+        keyboard = new HidKeyboard(this, this);
+        nfcAdapter = NfcAdapter.getDefaultAdapter(this);
+        tone = new ToneGenerator(AudioManager.STREAM_NOTIFICATION, 70);
+        vibrator = (Vibrator) getSystemService(VIBRATOR_SERVICE);
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        foreground = true;
+        enableNfc();
+        if (hasBluetoothPermission()) keyboard.start();
+        else requestBluetoothPermission();
+        manualInput.postDelayed(this::showPhoneKeyboard, 250);
+    }
+
+    @Override
+    protected void onPause() {
+        foreground = false;
+        if (nfcAdapter != null) nfcAdapter.disableReaderMode(this);
+        super.onPause();
+    }
+
+    @Override
+    protected void onStop() {
+        keyboard.stop();
+        super.onStop();
+    }
+
+    @Override
+    protected void onDestroy() {
+        keyboard.stop();
+        tone.release();
+        super.onDestroy();
+    }
+
+    private void enableNfc() {
+        if (nfcAdapter == null) {
+            nfcStatus.setText("NFC：此手机不支持，仍可手动输入");
+            return;
+        }
+        if (!nfcAdapter.isEnabled()) {
+            nfcStatus.setText("NFC：已关闭，请在系统设置中开启");
+            return;
+        }
+        int flags = NfcAdapter.FLAG_READER_NFC_A | NfcAdapter.FLAG_READER_NFC_B
+                | NfcAdapter.FLAG_READER_NFC_F | NfcAdapter.FLAG_READER_NFC_V
+                | NfcAdapter.FLAG_READER_SKIP_NDEF_CHECK;
+        nfcAdapter.enableReaderMode(this, this::onTagDiscovered, flags, null);
+        nfcStatus.setText("NFC：等待标签");
+    }
+
+    private void onTagDiscovered(Tag tag) {
+        byte[] id = tag.getId();
+        runOnUiThread(() -> {
+            if (!foreground) return;
+            String uid;
+            try {
+                uid = UidFormatter.format(id, reverseUid.isChecked());
+            } catch (IllegalArgumentException error) {
+                showError(error.getMessage());
+                return;
+            }
+            long now = SystemClock.elapsedRealtime();
+            if (uid.equals(lastUid) && now - lastUidAt < NFC_DEBOUNCE_MS) return;
+            String error = keyboard.sendText(uid, "NFC UID " + uid);
+            if (error != null) {
+                showError("NFC " + uid + "：" + error);
+                return;
+            }
+            lastUid = uid;
+            lastUidAt = now;
+            lastEvent.setText("NFC 已读取 " + uid + "，正在输入电脑");
+            playFeedback(false);
+        });
+    }
+
+    private void sendManual() {
+        String text = manualInput.getText().toString();
+        String error = keyboard.sendText(text, "手动输入（" + text.length() + " 字符）");
+        if (error != null) {
+            showError(error);
+            return;
+        }
+        manualInput.setText("");
+        lastManual = text;
+        lastEvent.setText("手动文本已排队，正在输入电脑");
+        showPhoneKeyboard();
+    }
+
+    private void showPhoneKeyboard() {
+        if (!foreground) return;
+        manualInput.requestFocus();
+        InputMethodManager inputMethod = (InputMethodManager) getSystemService(Context.INPUT_METHOD_SERVICE);
+        if (inputMethod != null) inputMethod.showSoftInput(manualInput, InputMethodManager.SHOW_IMPLICIT);
+    }
+
+    private boolean hasBluetoothPermission() {
+        return Build.VERSION.SDK_INT < Build.VERSION_CODES.S
+                || checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT) == PackageManager.PERMISSION_GRANTED;
+    }
+
+    private void requestBluetoothPermission() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return;
+        if (permissionRequested) {
+            bluetoothStatus.setText("蓝牙：请授予附近设备权限");
+            return;
+        }
+        permissionRequested = true;
+        requestPermissions(new String[]{Manifest.permission.BLUETOOTH_CONNECT}, BLUETOOTH_PERMISSION_REQUEST);
+    }
+
+    @Override
+    public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults);
+        if (requestCode == ADVERTISE_PERMISSION_REQUEST) {
+            if (grantResults.length > 0 && grantResults[0] == PackageManager.PERMISSION_GRANTED) {
+                startPairing();
+            } else {
+                showError("配对需要附近设备权限，请在系统设置中授权");
+            }
+            return;
+        }
+        if (requestCode != BLUETOOTH_PERMISSION_REQUEST) return;
+        permissionRequested = false;
+        if (grantResults.length > 0 && grantResults[0] == PackageManager.PERMISSION_GRANTED) {
+            if (foreground) keyboard.start();
+        } else {
+            bluetoothStatus.setText("蓝牙：缺少附近设备权限，可在系统设置中授权");
+        }
+    }
+
+    private void showDeviceChooser() {
+        if (!hasBluetoothPermission()) {
+            requestBluetoothPermission();
+            return;
+        }
+        List<BluetoothDevice> devices = keyboard.bondedDevices();
+        if (devices.isEmpty()) {
+            new AlertDialog.Builder(this)
+                    .setTitle("还没有已配对设备")
+                    .setMessage("请点“配对电脑”让手机暂时可被发现，再从电脑端发起配对。")
+                    .setPositiveButton("配对电脑", (dialog, which) -> startPairing())
+                    .setNegativeButton("取消", null)
+                    .show();
+            return;
+        }
+        String[] labels = new String[devices.size()];
+        for (int i = 0; i < devices.size(); i++) {
+            BluetoothDevice device = devices.get(i);
+            String name = device.getName();
+            labels[i] = (name == null ? "未命名设备" : name) + "（" + device.getAddress() + "）";
+        }
+        new AlertDialog.Builder(this)
+                .setTitle("选择已配对的电脑")
+                .setItems(labels, (dialog, which) -> keyboard.selectDevice(devices.get(which)))
+                .setPositiveButton("配对新设备", (dialog, which) -> startPairing())
+                .setNegativeButton("取消", null)
+                .show();
+    }
+
+    private void startPairing() {
+        if (!hasBluetoothPermission()) {
+            requestBluetoothPermission();
+            return;
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S
+                && checkSelfPermission(Manifest.permission.BLUETOOTH_ADVERTISE)
+                != PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(new String[]{Manifest.permission.BLUETOOTH_ADVERTISE},
+                    ADVERTISE_PERMISSION_REQUEST);
+            return;
+        }
+        if (!keyboard.isRegistered()) {
+            keyboard.start();
+            showError("请等待蓝牙键盘服务注册完成，再点“配对电脑”");
+            return;
+        }
+        Intent intent = new Intent(BluetoothAdapter.ACTION_REQUEST_DISCOVERABLE);
+        intent.putExtra(BluetoothAdapter.EXTRA_DISCOVERABLE_DURATION, 300);
+        try {
+            startActivityForResult(intent, DISCOVERABLE_REQUEST);
+        } catch (RuntimeException error) {
+            showError("无法启用蓝牙可发现模式");
+        }
+    }
+
+    @Override
+    protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode != DISCOVERABLE_REQUEST) return;
+        if (resultCode == RESULT_CANCELED) {
+            showError("蓝牙配对已取消");
+        } else {
+            lastEvent.setText("手机已暂时可被发现。请从电脑端发起配对，然后点“选择电脑”");
+        }
+    }
+
+    private void showError(String message) {
+        lastEvent.setText(message);
+        playFeedback(true);
+    }
+
+    private void playFeedback(boolean error) {
+        tone.startTone(error ? ToneGenerator.TONE_PROP_NACK : ToneGenerator.TONE_PROP_BEEP, 100);
+        if (vibrator != null && vibrator.hasVibrator()) {
+            vibrator.vibrate(VibrationEffect.createOneShot(error ? 120 : 40,
+                    VibrationEffect.DEFAULT_AMPLITUDE));
+        }
+    }
+
+    @Override
+    public void onStatus(String status) {
+        bluetoothStatus.setText(status);
+    }
+
+    @Override
+    public void onTextSent(String description) {
+        lastEvent.setText(description + "：按键已发出，请检查电脑输入框");
+    }
+
+    @Override
+    public void onSendError(String message) {
+        showError(message);
+    }
+}
