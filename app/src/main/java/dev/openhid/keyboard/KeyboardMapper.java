@@ -19,7 +19,7 @@ public final class KeyboardMapper {
         for (int i = 0; i < text.length(); i++) {
             char c = text.charAt(i);
             if (c < 0x20 || c > 0x7e) {
-                throw new IllegalArgumentException("仅支持单行 ASCII 文本；第 " + (i + 1) + " 个字符不支持");
+                throw new IllegalArgumentException("仅支持英文、数字和英文符号；第 " + (i + 1) + " 个字符无法发送");
             }
             result.add(map(c));
         }

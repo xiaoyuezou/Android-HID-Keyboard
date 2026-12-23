@@ -34,7 +34,7 @@ public class KeyboardMapperTest {
             KeyboardMapper.encode("AB中");
             fail("Expected unsupported character");
         } catch (IllegalArgumentException expected) {
-            assertEquals("仅支持单行 ASCII 文本；第 3 个字符不支持", expected.getMessage());
+            assertEquals("仅支持英文、数字和英文符号；第 3 个字符无法发送", expected.getMessage());
         }
     }
 }

@@ -25,6 +25,7 @@ import android.widget.Button;
 import android.widget.CheckBox;
 import android.widget.EditText;
 import android.widget.TextView;
+import android.widget.Toast;
 
 import java.util.List;
 
@@ -178,9 +179,11 @@ public final class MainActivity extends Activity implements HidKeyboard.Listener
         String text = manualInput.getText().toString();
         String error = keyboard.sendText(text, "手动输入（" + text.length() + " 字符）");
         if (error != null) {
+            manualInput.setError(error);
             showError(error);
             return;
         }
+        manualInput.setError(null);
         manualInput.setText("");
         lastManual = text;
         lastEvent.setText("手动文本已排队，正在输入电脑");
@@ -297,6 +300,7 @@ public final class MainActivity extends Activity implements HidKeyboard.Listener
 
     private void showError(String message) {
         lastEvent.setText(message);
+        Toast.makeText(this, message, Toast.LENGTH_LONG).show();
         playFeedback(true);
     }
 
