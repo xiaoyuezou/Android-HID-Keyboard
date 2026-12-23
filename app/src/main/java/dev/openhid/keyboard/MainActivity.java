@@ -10,7 +10,6 @@ import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.media.AudioManager;
 import android.media.ToneGenerator;
-import android.net.Uri;
 import android.nfc.NfcAdapter;
 import android.nfc.Tag;
 import android.os.Build;
@@ -18,8 +17,6 @@ import android.os.Bundle;
 import android.os.SystemClock;
 import android.os.VibrationEffect;
 import android.os.Vibrator;
-import android.text.InputFilter;
-import android.text.InputType;
 import android.view.KeyEvent;
 import android.view.WindowManager;
 import android.view.inputmethod.EditorInfo;
@@ -30,20 +27,12 @@ import android.widget.EditText;
 import android.widget.TextView;
 import android.widget.Toast;
 
-import java.io.IOException;
-import java.io.InputStream;
-import java.io.InputStreamReader;
-import java.io.OutputStream;
-import java.io.OutputStreamWriter;
-import java.nio.charset.StandardCharsets;
 import java.util.List;
 
 public final class MainActivity extends Activity implements HidKeyboard.Listener {
     private static final int BLUETOOTH_PERMISSION_REQUEST = 100;
     private static final int ADVERTISE_PERMISSION_REQUEST = 101;
     private static final int DISCOVERABLE_REQUEST = 102;
-    private static final int IMPORT_MAPPINGS_REQUEST = 103;
-    private static final int EXPORT_MAPPINGS_REQUEST = 104;
     private static final long NFC_DEBOUNCE_MS = 1500;
 
     private EditText manualInput;
@@ -51,19 +40,15 @@ public final class MainActivity extends Activity implements HidKeyboard.Listener
     private TextView nfcStatus;
     private TextView lastEvent;
     private CheckBox reverseUid;
-    private Button mappingSettings;
     private NfcAdapter nfcAdapter;
     private HidKeyboard keyboard;
-    private TagMappingStore tagMappings;
     private ToneGenerator tone;
     private Vibrator vibrator;
     private boolean foreground;
     private boolean permissionRequested;
     private String lastUid;
-    private String lastScannedUid;
     private long lastUidAt;
     private String lastManual;
-    private boolean mappingEnabled;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -78,7 +63,6 @@ public final class MainActivity extends Activity implements HidKeyboard.Listener
         lastEvent = findViewById(R.id.lastEvent);
         manualInput = findViewById(R.id.manualInput);
         reverseUid = findViewById(R.id.reverseUid);
-        mappingSettings = findViewById(R.id.mappingSettings);
         Button chooseDevice = findViewById(R.id.chooseDevice);
         Button pairDevice = findViewById(R.id.pairDevice);
         Button reconnect = findViewById(R.id.reconnect);
@@ -88,10 +72,6 @@ public final class MainActivity extends Activity implements HidKeyboard.Listener
         reverseUid.setChecked(getPreferences(MODE_PRIVATE).getBoolean("reverse_uid", false));
         reverseUid.setOnCheckedChangeListener((button, checked) ->
                 getPreferences(MODE_PRIVATE).edit().putBoolean("reverse_uid", checked).apply());
-        mappingEnabled = getPreferences(MODE_PRIVATE).getBoolean("mapping_enabled", false);
-        tagMappings = new TagMappingStore(this);
-        updateMappingButton();
-        mappingSettings.setOnClickListener(view -> showMappingSettings());
         chooseDevice.setOnClickListener(view -> showDeviceChooser());
         pairDevice.setOnClickListener(view -> startPairing());
         reconnect.setOnClickListener(view -> {
@@ -174,45 +154,23 @@ public final class MainActivity extends Activity implements HidKeyboard.Listener
         byte[] id = tag.getId();
         runOnUiThread(() -> {
             if (!foreground) return;
-            String rawUid;
+            String uid;
             try {
-                rawUid = UidFormatter.format(id, false);
+                uid = UidFormatter.format(id, reverseUid.isChecked());
             } catch (IllegalArgumentException error) {
                 showError(error.getMessage());
                 return;
             }
-            lastScannedUid = rawUid;
             long now = SystemClock.elapsedRealtime();
-            String scanKey = (mappingEnabled ? "mapped:" : "uid:") + rawUid;
-            if (scanKey.equals(lastUid) && now - lastUidAt < NFC_DEBOUNCE_MS) return;
-            lastUid = scanKey;
-            lastUidAt = now;
-            nfcStatus.setText("NFC：已读取 " + rawUid);
-
-            String output;
-            if (mappingEnabled) {
-                try {
-                    output = tagMappings.get(rawUid);
-                } catch (RuntimeException error) {
-                    showError("映射数据库读取失败");
-                    return;
-                }
-                if (output == null) {
-                    lastEvent.setText("标签 " + rawUid + " 未绑定；点“NFC 映射”录入输出值");
-                    Toast.makeText(this, "未绑定标签：" + rawUid, Toast.LENGTH_LONG).show();
-                    playFeedback(true);
-                    return;
-                }
-            } else {
-                output = UidFormatter.format(id, reverseUid.isChecked());
-            }
-            String error = keyboard.sendText(output,
-                    mappingEnabled ? "NFC 映射值 " + output : "NFC UID " + output);
+            if (uid.equals(lastUid) && now - lastUidAt < NFC_DEBOUNCE_MS) return;
+            String error = keyboard.sendText(uid, "NFC UID " + uid);
             if (error != null) {
-                showError("NFC " + rawUid + "：" + error);
+                showError("NFC " + uid + "：" + error);
                 return;
             }
-            lastEvent.setText("NFC 已读取 " + rawUid + "，正在输入 " + output);
+            lastUid = uid;
+            lastUidAt = now;
+            lastEvent.setText("NFC 已读取 " + uid + "，正在输入电脑");
             playFeedback(false);
         });
     }
@@ -230,131 +188,6 @@ public final class MainActivity extends Activity implements HidKeyboard.Listener
         lastManual = text;
         lastEvent.setText("手动文本已排队，正在输入电脑");
         showPhoneKeyboard();
-    }
-
-    private void updateMappingButton() {
-        mappingSettings.setText(mappingEnabled ? "NFC 映射：开" : "NFC 映射：关");
-        reverseUid.setEnabled(!mappingEnabled);
-    }
-
-    private void showMappingSettings() {
-        int count;
-        try {
-            count = tagMappings.count();
-        } catch (RuntimeException error) {
-            showError("映射数据库读取失败");
-            return;
-        }
-        String[] actions = {
-                mappingEnabled ? "关闭映射模式，发送原始 UID"
-                        : "开启映射模式（未绑定标签不发送）",
-                lastScannedUid == null ? "绑定标签（请先扫描）"
-                        : "绑定或修改 " + lastScannedUid,
-                "导出映射备份",
-                "导入映射备份"
-        };
-        new AlertDialog.Builder(this)
-                .setTitle("NFC 输出映射 · 已绑定 " + count + " 个")
-                .setItems(actions, (dialog, which) -> {
-                    if (which == 0) {
-                        mappingEnabled = !mappingEnabled;
-                        getPreferences(MODE_PRIVATE).edit()
-                                .putBoolean("mapping_enabled", mappingEnabled).apply();
-                        lastUid = null;
-                        updateMappingButton();
-                        lastEvent.setText(mappingEnabled
-                                ? "映射模式已开启：请扫描标签并绑定输出值"
-                                : "映射模式已关闭：扫描时发送原始 UID");
-                    } else if (which == 1) {
-                        bindLastTag();
-                    } else if (which == 2) {
-                        chooseExportFile();
-                    } else if (which == 3) {
-                        chooseImportFile();
-                    }
-                })
-                .setNegativeButton("关闭", null)
-                .show();
-    }
-
-    private void bindLastTag() {
-        if (lastScannedUid == null) {
-            showError("请先用 NFC 扫描标签");
-            return;
-        }
-        final String uidToBind = lastScannedUid;
-        String previous;
-        try {
-            previous = tagMappings.get(uidToBind);
-        } catch (RuntimeException error) {
-            showError("映射数据库读取失败");
-            return;
-        }
-        EditText valueInput = new EditText(this);
-        valueInput.setSingleLine(true);
-        valueInput.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
-        valueInput.setFilters(new InputFilter[]{new InputFilter.LengthFilter(256)});
-        valueInput.setHint("标签对应的输出值，例如 00000123");
-        if (previous != null) {
-            valueInput.setText(previous);
-            valueInput.selectAll();
-        }
-        AlertDialog.Builder builder = new AlertDialog.Builder(this)
-                .setTitle("绑定标签输出值")
-                .setMessage("UID：" + uidToBind + "\n保存后再次扫描标签即可发送。")
-                .setView(valueInput)
-                .setPositiveButton("保存", null)
-                .setNegativeButton("取消", null);
-        if (previous != null) builder.setNeutralButton("删除绑定", null);
-        AlertDialog dialog = builder.create();
-        dialog.setOnShowListener(ignored -> {
-            dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(view -> {
-                String value = valueInput.getText().toString();
-                try {
-                    TagMappingTsv.validateValue(value);
-                    tagMappings.put(uidToBind, value);
-                } catch (IllegalArgumentException error) {
-                    valueInput.setError(error.getMessage());
-                    return;
-                } catch (RuntimeException error) {
-                    showError("保存绑定失败");
-                    return;
-                }
-                lastUid = null;
-                lastEvent.setText("已绑定 " + uidToBind + " → " + value
-                        + "；再次扫描即可发送");
-                Toast.makeText(this, "标签绑定已保存", Toast.LENGTH_SHORT).show();
-                dialog.dismiss();
-            });
-            if (previous != null) {
-                dialog.getButton(AlertDialog.BUTTON_NEUTRAL).setOnClickListener(view -> {
-                    try {
-                        tagMappings.remove(uidToBind);
-                    } catch (RuntimeException error) {
-                        showError("删除绑定失败");
-                        return;
-                    }
-                    lastEvent.setText("已删除 " + uidToBind + " 的绑定");
-                    dialog.dismiss();
-                });
-            }
-        });
-        dialog.show();
-    }
-
-    private void chooseExportFile() {
-        Intent intent = new Intent(Intent.ACTION_CREATE_DOCUMENT);
-        intent.addCategory(Intent.CATEGORY_OPENABLE);
-        intent.setType("text/plain");
-        intent.putExtra(Intent.EXTRA_TITLE, "android-hid-mappings.tsv");
-        startActivityForResult(intent, EXPORT_MAPPINGS_REQUEST);
-    }
-
-    private void chooseImportFile() {
-        Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
-        intent.addCategory(Intent.CATEGORY_OPENABLE);
-        intent.setType("*/*");
-        startActivityForResult(intent, IMPORT_MAPPINGS_REQUEST);
     }
 
     private void showPhoneKeyboard() {
@@ -457,60 +290,12 @@ public final class MainActivity extends Activity implements HidKeyboard.Listener
     @Override
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
-        if (requestCode == EXPORT_MAPPINGS_REQUEST || requestCode == IMPORT_MAPPINGS_REQUEST) {
-            if (resultCode == RESULT_OK && data != null && data.getData() != null) {
-                if (requestCode == EXPORT_MAPPINGS_REQUEST) exportMappings(data.getData());
-                else importMappings(data.getData());
-            }
-            return;
-        }
         if (requestCode != DISCOVERABLE_REQUEST) return;
         if (resultCode == RESULT_CANCELED) {
             showError("蓝牙配对已取消");
         } else {
             lastEvent.setText("手机已暂时可被发现。请从电脑端发起配对，然后点“选择电脑”");
         }
-    }
-
-    private void exportMappings(Uri uri) {
-        new Thread(() -> {
-            try (OutputStream stream = getContentResolver().openOutputStream(uri)) {
-                if (stream == null) throw new IOException("无法打开保存位置");
-                List<TagMappingTsv.Entry> entries = tagMappings.all();
-                try (OutputStreamWriter writer = new OutputStreamWriter(stream,
-                        StandardCharsets.UTF_8)) {
-                    TagMappingTsv.write(writer, entries);
-                }
-                showFileResult("已导出 " + entries.size() + " 条映射", false);
-            } catch (Exception error) {
-                showFileResult("导出映射失败：" + error.getMessage(), true);
-            }
-        }, "mapping-export").start();
-    }
-
-    private void importMappings(Uri uri) {
-        new Thread(() -> {
-            try (InputStream stream = getContentResolver().openInputStream(uri)) {
-                if (stream == null) throw new IOException("无法打开映射文件");
-                List<TagMappingTsv.Entry> entries = TagMappingTsv.read(
-                        new InputStreamReader(stream, StandardCharsets.UTF_8));
-                int count = tagMappings.importEntries(entries);
-                showFileResult("已导入 " + count + " 条映射；相同 UID 的旧值已更新", false);
-            } catch (Exception error) {
-                showFileResult("导入映射失败：" + error.getMessage(), true);
-            }
-        }, "mapping-import").start();
-    }
-
-    private void showFileResult(String message, boolean error) {
-        runOnUiThread(() -> {
-            if (isDestroyed()) return;
-            if (error) showError(message);
-            else {
-                lastEvent.setText(message);
-                Toast.makeText(this, message, Toast.LENGTH_LONG).show();
-            }
-        });
     }
 
     private void showError(String message) {

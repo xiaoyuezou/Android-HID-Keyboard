@@ -31,12 +31,6 @@
             android:text="NFC：正在初始化" />
 
         <TextView
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:text="电脑输入法请切换到 ABC／英文，避免文字停在候选框"
-            android:textSize="12sp" />
-
-        <TextView
             android:id="@+id/lastEvent"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
@@ -73,12 +67,6 @@
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
                 android:text="UID 字节逆序" />
-
-            <Button
-                android:id="@+id/mappingSettings"
-                android:layout_width="wrap_content"
-                android:layout_height="wrap_content"
-                android:text="NFC 映射：关" />
         </LinearLayout>
 
         <LinearLayout
