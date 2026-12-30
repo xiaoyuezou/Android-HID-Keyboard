@@ -29,6 +29,7 @@ public final class HidKeyboard {
     private static final String HOST_ADDRESS = "host_address";
     private static final String HOST_NAME = "host_name";
     private static final int KEY_DELAY_MS = 18;
+    private static final int ENTER_DELAY_MS = 120;
     private static final int MAX_PENDING = 16;
 
     // Standard eight-byte, six-key rollover keyboard report, without a report ID.
@@ -264,6 +265,7 @@ public final class HidKeyboard {
             preferences.edit().putString(HOST_ADDRESS, device.getAddress())
                     .putString(HOST_NAME, name).apply();
             if (connected != null && hid != null && !connected.getAddress().equals(device.getAddress())) {
+                abortSending();
                 hid.disconnect(connected);
                 connected = null;
             }
@@ -288,16 +290,16 @@ public final class HidKeyboard {
     }
 
     /** Returns null when queued; otherwise returns an error message. */
-    public String sendText(String text, String description) {
+    public String sendText(String text, String description, boolean appendEnter) {
         List<KeyboardMapper.KeyStroke> strokes;
         try {
-            strokes = KeyboardMapper.encode(text);
+            strokes = KeyboardMapper.encode(text, appendEnter);
         } catch (IllegalArgumentException error) {
             return error.getMessage();
         }
         if (!isConnected()) return "蓝牙未连接，请连接电脑后重试";
         if (queue.size() >= MAX_PENDING) return "待发送内容过多，请稍后重试";
-        queue.add(new PendingText(strokes, description));
+        queue.add(new PendingText(strokes, appendEnter ? description + " + 回车" : description));
         if (!sending) {
             sending = true;
             main.post(sendNext);
@@ -392,17 +394,21 @@ public final class HidKeyboard {
             abortSending();
             return;
         }
+        int delay = KEY_DELAY_MS;
         if (releasePending) {
             releasePending = false;
             keyIndex++;
             if (keyIndex == current.strokes.size()) {
                 listener.onTextSent(current.description);
                 current = null;
+            } else if (current.strokes.get(keyIndex).usage == KeyboardMapper.ENTER) {
+                // Keep Enter in this job, after the last character and its modifiers are released.
+                delay = ENTER_DELAY_MS;
             }
         } else {
             releasePending = true;
         }
-        main.postDelayed(sendNext, KEY_DELAY_MS);
+        main.postDelayed(sendNext, delay);
     }
 
     private void abortSending() {

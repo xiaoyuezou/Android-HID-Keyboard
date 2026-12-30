@@ -62,11 +62,17 @@
                 android:layout_height="wrap_content"
                 android:text="重连" />
 
-            <CheckBox
-                android:id="@+id/reverseUid"
+            <Button
+                android:id="@+id/nfcMode"
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
-                android:text="UID 字节逆序" />
+                android:textAllCaps="false" />
+
+            <CheckBox
+                android:id="@+id/appendEnter"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="发送后回车" />
         </LinearLayout>
 
         <LinearLayout
@@ -102,7 +108,7 @@
         <TextView
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:text="手机确认键只发送文本，不向电脑发送回车。电脑光标需停在目标输入框。"
+            android:text="电脑光标需停在目标输入框。勾选“发送后回车”后，手动输入和 NFC 扫描都可能提交表单。"
             android:textSize="12sp" />
     </LinearLayout>
 </ScrollView>

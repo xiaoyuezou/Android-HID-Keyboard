@@ -12,6 +12,8 @@ import android.media.AudioManager;
 import android.media.ToneGenerator;
 import android.nfc.NfcAdapter;
 import android.nfc.Tag;
+import android.nfc.TagLostException;
+import android.nfc.tech.MifareClassic;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.SystemClock;
@@ -27,20 +29,33 @@ import android.widget.EditText;
 import android.widget.TextView;
 import android.widget.Toast;
 
+import java.io.IOException;
 import java.util.List;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 
 public final class MainActivity extends Activity implements HidKeyboard.Listener {
     private static final int BLUETOOTH_PERMISSION_REQUEST = 100;
     private static final int ADVERTISE_PERMISSION_REQUEST = 101;
     private static final int DISCOVERABLE_REQUEST = 102;
     private static final long NFC_DEBOUNCE_MS = 1500;
+    private static final int READ_ALL = 0;
+    private static final int UID_REVERSED = 2;
+    private static final String[] NFC_MODES = {"全读非零块", "UID 正序", "UID 逆序"};
 
     private EditText manualInput;
     private TextView bluetoothStatus;
     private TextView nfcStatus;
     private TextView lastEvent;
-    private CheckBox reverseUid;
+    private Button nfcModeButton;
+    private CheckBox appendEnter;
+    private int nfcMode;
     private NfcAdapter nfcAdapter;
+    private final ExecutorService nfcWorker = Executors.newSingleThreadExecutor();
+    private Future<?> activeScan;
+    private AlertDialog blockPicker;
+    private int readerSession;
     private HidKeyboard keyboard;
     private ToneGenerator tone;
     private Vibrator vibrator;
@@ -62,16 +77,25 @@ public final class MainActivity extends Activity implements HidKeyboard.Listener
         nfcStatus = findViewById(R.id.nfcStatus);
         lastEvent = findViewById(R.id.lastEvent);
         manualInput = findViewById(R.id.manualInput);
-        reverseUid = findViewById(R.id.reverseUid);
+        nfcModeButton = findViewById(R.id.nfcMode);
         Button chooseDevice = findViewById(R.id.chooseDevice);
         Button pairDevice = findViewById(R.id.pairDevice);
         Button reconnect = findViewById(R.id.reconnect);
         Button sendText = findViewById(R.id.sendText);
         Button restoreText = findViewById(R.id.restoreText);
 
-        reverseUid.setChecked(getPreferences(MODE_PRIVATE).getBoolean("reverse_uid", false));
-        reverseUid.setOnCheckedChangeListener((button, checked) ->
-                getPreferences(MODE_PRIVATE).edit().putBoolean("reverse_uid", checked).apply());
+        nfcMode = getPreferences(MODE_PRIVATE).getInt("nfc_mode", READ_ALL);
+        nfcModeButton.setText(NFC_MODES[nfcMode]);
+        nfcModeButton.setOnClickListener(view -> chooseNfcMode());
+        appendEnter = findViewById(R.id.appendEnter);
+        appendEnter.setChecked(getPreferences(MODE_PRIVATE).getBoolean("append_enter", false));
+        appendEnter.setOnCheckedChangeListener((button, checked) -> {
+            getPreferences(MODE_PRIVATE).edit().putBoolean("append_enter", checked).apply();
+            if (checked) {
+                Toast.makeText(this, "手动和 NFC 输入后都会按一次回车，可能提交网页表单",
+                        Toast.LENGTH_LONG).show();
+            }
+        });
         chooseDevice.setOnClickListener(view -> showDeviceChooser());
         pairDevice.setOnClickListener(view -> startPairing());
         reconnect.setOnClickListener(view -> {
@@ -117,7 +141,7 @@ public final class MainActivity extends Activity implements HidKeyboard.Listener
     @Override
     protected void onPause() {
         foreground = false;
-        if (nfcAdapter != null) nfcAdapter.disableReaderMode(this);
+        disableNfc();
         super.onPause();
     }
 
@@ -129,9 +153,41 @@ public final class MainActivity extends Activity implements HidKeyboard.Listener
 
     @Override
     protected void onDestroy() {
+        nfcWorker.shutdownNow();
         keyboard.stop();
         tone.release();
         super.onDestroy();
+    }
+
+    private void chooseNfcMode() {
+        new AlertDialog.Builder(this)
+                .setTitle("NFC 输入模式")
+                .setSingleChoiceItems(NFC_MODES, nfcMode, (dialog, which) -> {
+                    dialog.dismiss();
+                    if (which == nfcMode) return;
+                    disableNfc();
+                    nfcMode = which;
+                    lastUid = null;
+                    getPreferences(MODE_PRIVATE).edit().putInt("nfc_mode", which).apply();
+                    nfcModeButton.setText(NFC_MODES[which]);
+                    if (foreground) enableNfc();
+                })
+                .setNegativeButton("取消", null)
+                .show();
+    }
+
+    private void disableNfc() {
+        // Ignore old reader callbacks and results after a pause or a mode change.
+        readerSession++;
+        if (activeScan != null) {
+            activeScan.cancel(true);
+            activeScan = null;
+        }
+        if (blockPicker != null) {
+            blockPicker.dismiss();
+            blockPicker = null;
+        }
+        if (nfcAdapter != null) nfcAdapter.disableReaderMode(this);
     }
 
     private void enableNfc() {
@@ -146,38 +202,104 @@ public final class MainActivity extends Activity implements HidKeyboard.Listener
         int flags = NfcAdapter.FLAG_READER_NFC_A | NfcAdapter.FLAG_READER_NFC_B
                 | NfcAdapter.FLAG_READER_NFC_F | NfcAdapter.FLAG_READER_NFC_V
                 | NfcAdapter.FLAG_READER_SKIP_NDEF_CHECK;
-        nfcAdapter.enableReaderMode(this, this::onTagDiscovered, flags, null);
-        nfcStatus.setText("NFC：等待标签");
+        int session = readerSession;
+        nfcAdapter.enableReaderMode(this, tag ->
+                runOnUiThread(() -> onTagDiscovered(tag, session)), flags, null);
+        nfcStatus.setText("NFC：等待标签 · " + NFC_MODES[nfcMode]);
     }
 
-    private void onTagDiscovered(Tag tag) {
-        byte[] id = tag.getId();
+    private void onTagDiscovered(Tag tag, int session) {
+        if (!foreground || session != readerSession || activeScan != null || blockPicker != null) return;
+        String uid;
+        try {
+            uid = UidFormatter.format(tag.getId(), nfcMode == UID_REVERSED);
+        } catch (IllegalArgumentException error) {
+            showError(error.getMessage());
+            return;
+        }
+        if (uid.equals(lastUid) && SystemClock.elapsedRealtime() - lastUidAt < NFC_DEBOUNCE_MS) return;
+        if (nfcMode != READ_ALL) {
+            sendNfc(uid, uid, "NFC UID " + uid);
+            return;
+        }
+        nfcStatus.setText("NFC：正在读取全部数据块，请保持贴卡");
+        activeScan = nfcWorker.submit(() -> readClassic(tag, uid, session));
+    }
+
+    private void readClassic(Tag tag, String uid, int session) {
+        List<ClassicScan.TextBlock> candidates;
+        try (MifareClassic card = MifareClassic.get(tag)) {
+            if (card == null) {
+                throw new ClassicScan.ScanException("手机或标签不支持 MIFARE Classic，可切换到 UID 模式");
+            }
+            card.connect();
+            candidates = ClassicScan.readAll(card.getSectorCount(), card::getBlockCountInSector,
+                    sector -> card.authenticateSectorWithKeyA(sector, MifareClassic.KEY_DEFAULT),
+                    card::readBlock);
+        } catch (TagLostException error) {
+            finishScan(session, () -> showError("标签已移开，未发送，请重新贴卡"));
+            return;
+        } catch (ClassicScan.ScanException error) {
+            finishScan(session, () -> showError(error.getMessage()));
+            return;
+        } catch (IOException | RuntimeException error) {
+            finishScan(session, () -> showError("NFC 读取中断，未发送，请重新贴卡"));
+            return;
+        }
+        finishScan(session, () -> chooseBlock(uid, candidates));
+    }
+
+    private void finishScan(int session, Runnable result) {
         runOnUiThread(() -> {
-            if (!foreground) return;
-            String uid;
-            try {
-                uid = UidFormatter.format(id, reverseUid.isChecked());
-            } catch (IllegalArgumentException error) {
-                showError(error.getMessage());
-                return;
-            }
-            long now = SystemClock.elapsedRealtime();
-            if (uid.equals(lastUid) && now - lastUidAt < NFC_DEBOUNCE_MS) return;
-            String error = keyboard.sendText(uid, "NFC UID " + uid);
-            if (error != null) {
-                showError("NFC " + uid + "：" + error);
-                return;
-            }
-            lastUid = uid;
-            lastUidAt = now;
-            lastEvent.setText("NFC 已读取 " + uid + "，正在输入电脑");
-            playFeedback(false);
+            if (!foreground || session != readerSession) return;
+            activeScan = null;
+            nfcStatus.setText("NFC：等待标签 · " + NFC_MODES[nfcMode]);
+            result.run();
         });
+    }
+
+    private void chooseBlock(String uid, List<ClassicScan.TextBlock> candidates) {
+        if (candidates.size() == 1) {
+            sendBlock(uid, candidates.get(0));
+            return;
+        }
+        String[] labels = new String[candidates.size()];
+        for (int i = 0; i < labels.length; i++) {
+            ClassicScan.TextBlock block = candidates.get(i);
+            labels[i] = block.label() + "    " + block.text;
+        }
+        blockPicker = new AlertDialog.Builder(this)
+                .setTitle("发现多个文本块，选择要发送的内容")
+                .setItems(labels, (dialog, which) -> {
+                    if (foreground && dialog == blockPicker) sendBlock(uid, candidates.get(which));
+                })
+                .setNegativeButton("取消", null)
+                .setOnDismissListener(dialog -> {
+                    if (dialog == blockPicker) blockPicker = null;
+                })
+                .show();
+    }
+
+    private void sendBlock(String uid, ClassicScan.TextBlock block) {
+        sendNfc(uid, block.text, "NFC " + block.label() + "（" + block.text.length() + " 字符）");
+    }
+
+    private void sendNfc(String uid, String text, String description) {
+        String error = keyboard.sendText(text, description, appendEnter.isChecked());
+        if (error != null) {
+            showError(description + "：" + error);
+            return;
+        }
+        lastUid = uid;
+        lastUidAt = SystemClock.elapsedRealtime();
+        lastEvent.setText(description + "，正在输入电脑");
+        playFeedback(false);
     }
 
     private void sendManual() {
         String text = manualInput.getText().toString();
-        String error = keyboard.sendText(text, "手动输入（" + text.length() + " 字符）");
+        String error = keyboard.sendText(text, "手动输入（" + text.length() + " 字符）",
+                appendEnter.isChecked());
         if (error != null) {
             manualInput.setError(error);
             showError(error);

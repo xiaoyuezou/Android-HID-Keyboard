@@ -7,15 +7,20 @@ import java.util.List;
 /** Maps printable US-layout ASCII characters to HID keyboard usages. */
 public final class KeyboardMapper {
     public static final int LEFT_SHIFT = 0x02;
+    static final int ENTER = 0x28;
 
     private KeyboardMapper() {
     }
 
     public static List<KeyStroke> encode(String text) {
+        return encode(text, false);
+    }
+
+    public static List<KeyStroke> encode(String text, boolean appendEnter) {
         if (text == null || text.isEmpty()) {
             throw new IllegalArgumentException("输入内容不能为空");
         }
-        List<KeyStroke> result = new ArrayList<>(text.length());
+        List<KeyStroke> result = new ArrayList<>(text.length() + (appendEnter ? 1 : 0));
         for (int i = 0; i < text.length(); i++) {
             char c = text.charAt(i);
             if (c < 0x20 || c > 0x7e) {
@@ -23,6 +28,8 @@ public final class KeyboardMapper {
             }
             result.add(map(c));
         }
+        // Only the explicit option can generate Enter. Input remains printable ASCII.
+        if (appendEnter) result.add(plain(ENTER));
         return Collections.unmodifiableList(result);
     }
 
